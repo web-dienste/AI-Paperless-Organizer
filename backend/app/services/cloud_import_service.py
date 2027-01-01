@@ -34,6 +34,14 @@ def get_cloud_sync_state() -> Dict:
     return _cloud_sync_state
 
 
+def _rclone_error_text(stderr: bytes) -> str:
+    """Fehlerausgabe von rclone als eine Zeile: Fehlerzeilen zuerst, Hinweiszeilen (NOTICE) dahinter."""
+    lines = [ln.strip() for ln in stderr.decode(errors="replace").splitlines() if ln.strip()]
+    notices = [ln for ln in lines if "NOTICE:" in ln]
+    others = [ln for ln in lines if "NOTICE:" not in ln]
+    return " | ".join(others + notices)
+
+
 class CloudImportService:
 
     # ── WebDAV ──────────────────────────────────────────────────────────────
@@ -142,17 +150,46 @@ class CloudImportService:
                 f.write(source.rclone_config)
         return path
 
-    async def list_files_rclone(self, source) -> List[Dict]:
-        conf = self._rclone_conf_path(source)
-        remote = f"{source.rclone_remote}:{source.rclone_path or '/'}"
+    async def _run_rclone(self, args: List[str], timeout: float) -> bytes:
+        """rclone ausführen und die Standardausgabe zurückgeben.
+
+        Läuft die Zeit ab oder wird die Aufgabe abgebrochen, wird der Prozess beendet;
+        wait_for allein bricht nur das Warten ab.
+        """
         proc = await asyncio.create_subprocess_exec(
-            "rclone", "lsjson", remote, "--max-depth", "1", "--config", conf,
+            "rclone", *args,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
         )
-        stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=60.0)
+        try:
+            stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=timeout)
+        except asyncio.TimeoutError:
+            logger.warning(f"rclone {args[0]} timed out after {int(timeout)}s, killing process")
+            raise RuntimeError(ui_text(
+                f"Zeitüberschreitung: rclone ({args[0]}) hat nach {int(timeout)} Sekunden nicht geantwortet und wurde beendet. "
+                "Internetverbindung und Erreichbarkeit des Cloud-Dienstes prüfen.",
+                f"Timeout: rclone ({args[0]}) did not respond within {int(timeout)} seconds and was stopped. "
+                "Check the internet connection and whether the cloud service is reachable.",
+            )) from None
+        finally:
+            if proc.returncode is None:
+                try:
+                    proc.kill()
+                    await asyncio.wait_for(proc.wait(), timeout=5.0)
+                except ProcessLookupError:
+                    pass  # Prozess war bereits beendet
+                except asyncio.TimeoutError:
+                    logger.warning(f"rclone {args[0]}: process still running after kill")
         if proc.returncode != 0:
-            raise RuntimeError(f"rclone lsjson failed: {stderr.decode()}")
+            raise RuntimeError(f"rclone {args[0]} failed: {_rclone_error_text(stderr)}")
+        return stdout
+
+    async def list_files_rclone(self, source) -> List[Dict]:
+        conf = self._rclone_conf_path(source)
+        remote = f"{source.rclone_remote}:{source.rclone_path or '/'}"
+        stdout = await self._run_rclone(
+            ["lsjson", remote, "--max-depth", "1", "--config", conf], timeout=60.0
+        )
 
         items = json.loads(stdout.decode())
         files = []
@@ -181,14 +218,7 @@ class CloudImportService:
             tmp_path = tmp.name
 
         try:
-            proc = await asyncio.create_subprocess_exec(
-                "rclone", "copyto", remote, tmp_path, "--config", conf,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-            )
-            _, stderr = await asyncio.wait_for(proc.communicate(), timeout=120.0)
-            if proc.returncode != 0:
-                raise RuntimeError(f"rclone copyto failed: {stderr.decode()}")
+            await self._run_rclone(["copyto", remote, tmp_path, "--config", conf], timeout=120.0)
             with open(tmp_path, "rb") as f:
                 return f.read()
         finally:
@@ -199,14 +229,9 @@ class CloudImportService:
         """List folders on an rclone remote for folder browser."""
         conf = self._rclone_conf_path(source)
         remote = f"{source.rclone_remote}:{path}"
-        proc = await asyncio.create_subprocess_exec(
-            "rclone", "lsjson", remote, "--dirs-only", "--max-depth", "1", "--config", conf,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
+        stdout = await self._run_rclone(
+            ["lsjson", remote, "--dirs-only", "--max-depth", "1", "--config", conf], timeout=30.0
         )
-        stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=30.0)
-        if proc.returncode != 0:
-            raise RuntimeError(f"rclone lsjson failed: {stderr.decode()}")
         items = json.loads(stdout.decode())
         folders = []
         for item in items:
@@ -280,14 +305,7 @@ class CloudImportService:
         conf = self._rclone_conf_path(source)
         remote_base = (source.rclone_path or "/").rstrip("/")
         remote = f"{source.rclone_remote}:{remote_base}/{file_name}"
-        proc = await asyncio.create_subprocess_exec(
-            "rclone", "deletefile", remote, "--config", conf,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-        )
-        _, stderr = await asyncio.wait_for(proc.communicate(), timeout=30.0)
-        if proc.returncode != 0:
-            raise RuntimeError(f"rclone deletefile failed: {stderr.decode()}")
+        await self._run_rclone(["deletefile", remote, "--config", conf], timeout=30.0)
 
     # ── Local folder ────────────────────────────────────────────────────────
 
@@ -437,7 +455,7 @@ class CloudImportService:
                 return {"ok": False, "message": ui_text("Unbekannter Quelltyp", "Unknown source type"), "files": 0}
             return {"ok": True, "message": ui_text(f"Verbindung OK – {len(files)} Dokument(e) gefunden", f"Connection OK – {len(files)} document(s) found"), "files": len(files)}
         except Exception as e:
-            return {"ok": False, "message": str(e), "files": 0}
+            return {"ok": False, "message": str(e) or type(e).__name__, "files": 0}
 
 
 # ── Singleton + polling loop ─────────────────────────────────────────────────
@@ -499,15 +517,20 @@ async def cloud_sync_loop():
                         stats = await _service.sync_source(source, pl_client, db)
                         source.last_status = "idle"
                         source.last_checked_at = datetime.utcnow()
-                        logger.info(
+                        # Läufe ohne jedes Ergebnis nur auf DEBUG, sonst füllt die Zeile das Log
+                        level = logging.INFO if (stats["imported"] or stats["skipped"] or stats["errors"]) else logging.DEBUG
+                        logger.log(
+                            level,
                             f"Cloud sync '{source.name}': "
                             f"{stats['imported']} importiert, {stats['skipped']} übersprungen, {stats['errors']} Fehler"
                         )
                     except Exception as e:
+                        # Ausnahmen ohne Text (z. B. Zeitüberschreitungen) mit ihrem Typnamen melden
+                        msg = str(e) or type(e).__name__
                         source.last_status = "error"
-                        source.last_error = str(e)
+                        source.last_error = msg
                         source.last_checked_at = datetime.utcnow()
-                        logger.error(f"Cloud sync '{source.name}' fehlgeschlagen: {e}")
+                        logger.error(f"Cloud sync '{source.name}' fehlgeschlagen: {msg}")
 
                     _cloud_sync_state["running"] = False
                     _cloud_sync_state["current_source_id"] = None

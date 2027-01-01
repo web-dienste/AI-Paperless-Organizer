@@ -12,6 +12,41 @@ logging.basicConfig(
     format="%(levelname)s %(name)s: %(message)s",
     stream=sys.stdout,
 )
+
+
+def _drop_httpx_success(record: logging.LogRecord) -> bool:
+    """httpx schreibt jede ausgehende Anfrage auf INFO; im Log bleiben Weiterleitungen und Fehlantworten (ab Status 300)."""
+    args = record.args
+    return not (
+        record.levelno == logging.INFO
+        and isinstance(record.msg, str)
+        and record.msg.startswith("HTTP Request:")
+        and isinstance(args, tuple)
+        and len(args) == 5
+        and isinstance(args[3], int)
+        and args[3] < 300
+    )
+
+
+def _drop_health_access(record: logging.LogRecord) -> bool:
+    """Zugriffslog von uvicorn: erfolgreiche Healthchecks (/api/health mit Status 200) auslassen."""
+    args = record.args
+    return not (
+        isinstance(args, tuple)
+        and len(args) == 5
+        and isinstance(args[2], str)
+        and args[2].split("?", 1)[0] == "/api/health"
+        and isinstance(args[4], int)
+        and args[4] == 200
+    )
+
+
+# Filter statt Stufe WARNING: httpx meldet auch Fehlantworten nur auf INFO, und die sollen bleiben.
+# Einträge mit unerwarteter Form bleiben im Log. uvicorn richtet seine Logger vor dem Laden
+# dieses Moduls ein; der Filter am Logger "uvicorn.access" greift deshalb.
+logging.getLogger("httpx").addFilter(_drop_httpx_success)
+logging.getLogger("uvicorn.access").addFilter(_drop_health_access)
+
 from app.routers import paperless, correspondents, tags, document_types, settings, llm, debug, statistics, ignored_items, ocr, cleanup, classifier, rag, api_keys, cloud_import, duplicates, match
 from app.routers.ocr import ocr_settings, get_ocr_service, refresh_provider_ollama_url
 from app.services.ocr_service import watchdog_state

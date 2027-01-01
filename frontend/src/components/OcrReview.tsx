@@ -29,6 +29,7 @@ interface ReviewItem {
     ratio: number
     timestamp: string
     suggest_keep_original?: boolean
+    truncated_pages?: number[]
 }
 
 interface IgnoreItem {
@@ -303,10 +304,10 @@ export default function OcrReview({ onRecheckDocument, hideSubLists }: OcrReview
                 >
                     {/* Item Header */}
                     <div
-                        className="p-5 flex items-center justify-between cursor-pointer hover:bg-surface-700/30 transition-colors"
+                        className="p-5 flex flex-wrap items-center justify-between gap-y-4 cursor-pointer hover:bg-surface-700/30 transition-colors"
                         onClick={() => setExpandedId(expandedId === item.document_id ? null : item.document_id)}
                     >
-                        <div className="flex items-center gap-4">
+                        <div className="flex items-center gap-4 grow basis-64">
                             <div className="p-2 bg-amber-500/20 rounded-lg">
                                 <FileText className="w-5 h-5 text-amber-400" />
                             </div>
@@ -320,10 +321,17 @@ export default function OcrReview({ onRecheckDocument, hideSubLists }: OcrReview
                             </div>
                         </div>
 
-                        <div className="flex items-center gap-4">
+                        <div className="flex flex-wrap items-center justify-end gap-4 ml-auto">
                             {item.suggest_keep_original && (
                                 <div className="px-3 py-1.5 rounded-lg text-xs font-bold bg-orange-500/20 text-orange-300 border border-orange-500/40 flex items-center gap-1.5">
                                     <AlertTriangle className="w-3.5 h-3.5" />{tr("Original empfohlen")}</div>
+                            )}
+                            {item.truncated_pages && item.truncated_pages.length > 0 && (
+                                <div
+                                    className="px-3 py-1.5 rounded-lg text-xs font-bold bg-red-500/20 text-red-300 border border-red-500/30 flex items-center gap-1.5"
+                                    title={`${tr("Seite(n) {pages} unvollständig", { pages: item.truncated_pages.join(', ') })}. ${tr("Auf diesen Seiten endete die Ausgabe des Modells an der Ausgabegrenze. Der neue Text ist dort wahrscheinlich unvollständig.")}`}
+                                >
+                                    <AlertTriangle className="w-3.5 h-3.5" />{tr("Seite(n) {pages} unvollständig", { pages: item.truncated_pages.slice(0, 5).join(', ') + (item.truncated_pages.length > 5 ? ', …' : '') })}</div>
                             )}
                             <div className={clsx(
                                 'px-3 py-1.5 rounded-lg text-sm font-bold',
@@ -336,7 +344,7 @@ export default function OcrReview({ onRecheckDocument, hideSubLists }: OcrReview
                                 {item.ratio}% — {item.new_length.toLocaleString(locale)}{tr(" vs ")}{item.old_length.toLocaleString(locale)}{tr(" Zeichen")}</div>
 
                             {/* Action buttons */}
-                            <div className="flex gap-2" onClick={(e) => e.stopPropagation()}>
+                            <div className="flex flex-wrap justify-end gap-2" onClick={(e) => e.stopPropagation()}>
                                 {onRecheckDocument && (
                                     <button
                                         onClick={() => onRecheckDocument(item.document_id)}

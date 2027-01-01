@@ -125,7 +125,9 @@ export default function TagCleanupWizard() {
     doctype: number[]
     similar: number[]
   }>({ empty: [], single_doc: [], nonsense: [], correspondent: [], doctype: [], similar: [] })
-  const [ignoringItemId, setIgnoringItemId] = useState<number | null>(null)
+  const [ignoringItemIds, setIgnoringItemIds] = useState<number[]>([])
+  // Gelöscht werden darf erst, wenn die Ignorier-Liste geladen ist ('ok')
+  const [ignoredIdsStatus, setIgnoredIdsStatus] = useState<'loading' | 'ok' | 'error'>('loading')
   
   // Saved analysis info
   const [savedNonsenseInfo, setSavedNonsenseInfo] = useState<{ exists: boolean; created_at?: string } | null>(null)
@@ -291,13 +293,15 @@ export default function TagCleanupWizard() {
         api.getIgnoredIds('tag', 'similar')
       ])
       setIgnoredItemIds({ empty, single_doc, nonsense, correspondent, doctype, similar })
+      setIgnoredIdsStatus('ok')
     } catch (e) {
       console.error('Failed to load ignored item IDs:', e)
+      setIgnoredIdsStatus('error')
     }
   }
   
   const handleIgnoreItem = async (itemId: number, itemName: string, analysisType: 'empty' | 'single_doc' | 'nonsense' | 'correspondent' | 'doctype' | 'similar') => {
-    setIgnoringItemId(itemId)
+    setIgnoringItemIds(prev => [...prev, itemId])
     try {
       const apiType = analysisType === 'correspondent' ? 'correspondent_match' : analysisType === 'doctype' ? 'doctype_match' : analysisType
       await api.addIgnoredItem({
@@ -319,7 +323,7 @@ export default function TagCleanupWizard() {
     } catch (e) {
       console.error('Failed to ignore item:', e)
     } finally {
-      setIgnoringItemId(null)
+      setIgnoringItemIds(prev => prev.filter(id => id !== itemId))
     }
   }
   
@@ -635,6 +639,20 @@ export default function TagCleanupWizard() {
     return { deleted: allDeleted, deleted_count: allDeleted.length }
   }
 
+  // Was der Ausführen-Knopf löscht: Tags, die in der Liste stehen, angehakt sind und nicht auf der
+  // Ignorier-Liste des Schritts stehen. Die Auswahl allein reicht nicht: Die Vorauswahl entsteht,
+  // bevor die Ignorier-Liste geladen ist, und enthält deshalb auch ausgeblendete Tags.
+  const getIdsToDelete = (step: number): number[] => {
+    switch(step) {
+      case 1: return emptyTags.filter(t => selectedEmpty.has(t.id) && !ignoredItemIds.empty.includes(t.id)).map(t => t.id)
+      case 2: return singleDocTags.filter(t => selectedSingleDoc.has(t.id) && !ignoredItemIds.single_doc.includes(t.id)).map(t => t.id)
+      case 3: return nonsenseTags.filter(t => selectedNonsense.has(t.id) && !ignoredItemIds.nonsense.includes(t.id)).map(t => t.id)
+      case 4: return correspondentMatches.filter(m => selectedCorrespondentMatches.has(m.tag_id) && !ignoredItemIds.correspondent.includes(m.tag_id)).map(m => m.tag_id)
+      case 5: return docTypeMatches.filter(m => selectedDocTypeMatches.has(m.tag_id) && !ignoredItemIds.doctype.includes(m.tag_id)).map(m => m.tag_id)
+      default: return []
+    }
+  }
+
   const executeStep = async (step: number) => {
     setProcessing(true)
     setError(null)
@@ -647,7 +665,7 @@ export default function TagCleanupWizard() {
       
       switch(step) {
         case 1: {
-          const ids = emptyTags.filter(t => selectedEmpty.has(t.id)).map(t => t.id)
+          const ids = getIdsToDelete(1)
           requestedCount = ids.length
           const r = await bulkDeleteWithProgress(ids)
           deletedTagIds = r.deleted
@@ -655,7 +673,7 @@ export default function TagCleanupWizard() {
           break
         }
         case 2: {
-          const ids = singleDocTags.filter(t => selectedSingleDoc.has(t.id)).map(t => t.id)
+          const ids = getIdsToDelete(2)
           requestedCount = ids.length
           const r = await bulkDeleteWithProgress(ids)
           deletedTagIds = r.deleted
@@ -663,7 +681,7 @@ export default function TagCleanupWizard() {
           break
         }
         case 3: {
-          const ids = nonsenseTags.filter(t => selectedNonsense.has(t.id)).map(t => t.id)
+          const ids = getIdsToDelete(3)
           requestedCount = ids.length
           const r = await bulkDeleteWithProgress(ids)
           deletedTagIds = r.deleted
@@ -671,7 +689,7 @@ export default function TagCleanupWizard() {
           break
         }
         case 4: {
-          const ids = correspondentMatches.filter(m => selectedCorrespondentMatches.has(m.tag_id)).map(m => m.tag_id)
+          const ids = getIdsToDelete(4)
           requestedCount = ids.length
           const r = await bulkDeleteWithProgress(ids)
           deletedTagIds = r.deleted
@@ -679,7 +697,7 @@ export default function TagCleanupWizard() {
           break
         }
         case 5: {
-          const ids = docTypeMatches.filter(m => selectedDocTypeMatches.has(m.tag_id)).map(m => m.tag_id)
+          const ids = getIdsToDelete(5)
           requestedCount = ids.length
           const r = await bulkDeleteWithProgress(ids)
           deletedTagIds = r.deleted
@@ -799,11 +817,16 @@ export default function TagCleanupWizard() {
                   <span className="text-surface-200 flex-1">{tag.name}</span>
                   <button
                     onClick={() => handleIgnoreItem(tag.id, tag.name, 'empty')}
-                    disabled={ignoringItemId === tag.id}
-                    className="p-1.5 rounded text-surface-500 hover:text-emerald-400 hover:bg-emerald-500/10 transition-colors"
+                    disabled={processing || ignoringItemIds.includes(tag.id)}
+                    className={clsx(
+                      'p-1.5 rounded text-surface-500 transition-colors',
+                      processing
+                        ? 'opacity-40 cursor-not-allowed'
+                        : 'hover:text-emerald-400 hover:bg-emerald-500/10'
+                    )}
                     title={tr("Auf Ignorier-Liste setzen")}
                   >
-                    {ignoringItemId === tag.id ? (
+                    {ignoringItemIds.includes(tag.id) ? (
                       <Loader2 className="w-4 h-4 animate-spin" />
                     ) : (
                       <Ban className="w-4 h-4" />
@@ -879,11 +902,16 @@ export default function TagCleanupWizard() {
                     </div>
                     <button
                       onClick={() => handleIgnoreItem(tag.id, tag.name, 'single_doc')}
-                      disabled={ignoringItemId === tag.id}
-                      className="p-1.5 rounded text-surface-500 hover:text-emerald-400 hover:bg-emerald-500/10 transition-colors"
+                      disabled={processing || ignoringItemIds.includes(tag.id)}
+                      className={clsx(
+                        'p-1.5 rounded text-surface-500 transition-colors',
+                        processing
+                          ? 'opacity-40 cursor-not-allowed'
+                          : 'hover:text-emerald-400 hover:bg-emerald-500/10'
+                      )}
                       title={tr("Auf Ignorier-Liste setzen")}
                     >
-                      {ignoringItemId === tag.id ? (
+                      {ignoringItemIds.includes(tag.id) ? (
                         <Loader2 className="w-4 h-4 animate-spin" />
                       ) : (
                         <Ban className="w-4 h-4" />
@@ -1058,11 +1086,16 @@ export default function TagCleanupWizard() {
                     </div>
                     <button
                       onClick={() => handleIgnoreItem(tag.id, tag.name, 'nonsense')}
-                      disabled={ignoringItemId === tag.id}
-                      className="p-1.5 rounded text-surface-500 hover:text-red-400 hover:bg-red-500/10 transition-colors"
+                      disabled={processing || ignoringItemIds.includes(tag.id)}
+                      className={clsx(
+                        'p-1.5 rounded text-surface-500 transition-colors',
+                        processing
+                          ? 'opacity-40 cursor-not-allowed'
+                          : 'hover:text-red-400 hover:bg-red-500/10'
+                      )}
                       title={tr("Dauerhaft ignorieren")}
                     >
-                      {ignoringItemId === tag.id ? (
+                      {ignoringItemIds.includes(tag.id) ? (
                         <Loader2 className="w-4 h-4 animate-spin" />
                       ) : (
                         <Ban className="w-4 h-4" />
@@ -1192,11 +1225,16 @@ export default function TagCleanupWizard() {
                     </div>
                     <button
                       onClick={() => handleIgnoreItem(match.tag_id, match.tag_name, 'correspondent')}
-                      disabled={ignoringItemId === match.tag_id}
-                      className="p-1.5 rounded text-surface-500 hover:text-red-400 hover:bg-red-500/10 transition-colors"
+                      disabled={processing || ignoringItemIds.includes(match.tag_id)}
+                      className={clsx(
+                        'p-1.5 rounded text-surface-500 transition-colors',
+                        processing
+                          ? 'opacity-40 cursor-not-allowed'
+                          : 'hover:text-red-400 hover:bg-red-500/10'
+                      )}
                       title={tr("Dauerhaft ignorieren")}
                     >
-                      {ignoringItemId === match.tag_id ? (
+                      {ignoringItemIds.includes(match.tag_id) ? (
                         <Loader2 className="w-4 h-4 animate-spin" />
                       ) : (
                         <Ban className="w-4 h-4" />
@@ -1326,11 +1364,16 @@ export default function TagCleanupWizard() {
                     </div>
                     <button
                       onClick={() => handleIgnoreItem(match.tag_id, match.tag_name, 'doctype')}
-                      disabled={ignoringItemId === match.tag_id}
-                      className="p-1.5 rounded text-surface-500 hover:text-red-400 hover:bg-red-500/10 transition-colors"
+                      disabled={processing || ignoringItemIds.includes(match.tag_id)}
+                      className={clsx(
+                        'p-1.5 rounded text-surface-500 transition-colors',
+                        processing
+                          ? 'opacity-40 cursor-not-allowed'
+                          : 'hover:text-red-400 hover:bg-red-500/10'
+                      )}
                       title={tr("Dauerhaft ignorieren")}
                     >
-                      {ignoringItemId === match.tag_id ? (
+                      {ignoringItemIds.includes(match.tag_id) ? (
                         <Loader2 className="w-4 h-4 animate-spin" />
                       ) : (
                         <Ban className="w-4 h-4" />
@@ -1423,11 +1466,11 @@ export default function TagCleanupWizard() {
     if (needsAnalysis) return tr("Erst analysieren")
     
     switch(currentStep) {
-      case 1: return tr("{count} Tags löschen", { count: selectedEmpty.size })
-      case 2: return tr("{count} Tags löschen", { count: selectedSingleDoc.size })
-      case 3: return tr("{count} Tags löschen", { count: selectedNonsense.size })
-      case 4: return tr("{count} Tags entfernen", { count: selectedCorrespondentMatches.size })
-      case 5: return tr("{count} Tags entfernen", { count: selectedDocTypeMatches.size })
+      case 1: return tr("{count} Tags löschen", { count: getIdsToDelete(1).length })
+      case 2: return tr("{count} Tags löschen", { count: getIdsToDelete(2).length })
+      case 3: return tr("{count} Tags löschen", { count: getIdsToDelete(3).length })
+      case 4: return tr("{count} Tags entfernen", { count: getIdsToDelete(4).length })
+      case 5: return tr("{count} Tags entfernen", { count: getIdsToDelete(5).length })
       case 6: return tr("Fertig")
       default: return tr("Ausführen")
     }
@@ -1436,13 +1479,15 @@ export default function TagCleanupWizard() {
   const canExecute = () => {
     const needsAnalysis = STEPS[currentStep - 1].needsAI && !stepStatus[currentStep]?.analyzed
     if (needsAnalysis) return false
+    // Nicht löschen, solange die Ignorier-Liste fehlt oder ein Tag gerade auf die Ignorier-Liste gesetzt wird
+    if (currentStep <= 5 && (ignoredIdsStatus !== 'ok' || ignoringItemIds.length > 0)) return false
     
     switch(currentStep) {
-      case 1: return selectedEmpty.size > 0
-      case 2: return selectedSingleDoc.size > 0
-      case 3: return selectedNonsense.size > 0
-      case 4: return selectedCorrespondentMatches.size > 0
-      case 5: return selectedDocTypeMatches.size > 0
+      case 1: return getIdsToDelete(1).length > 0
+      case 2: return getIdsToDelete(2).length > 0
+      case 3: return getIdsToDelete(3).length > 0
+      case 4: return getIdsToDelete(4).length > 0
+      case 5: return getIdsToDelete(5).length > 0
       case 6: return true
       default: return false
     }
@@ -1533,6 +1578,13 @@ export default function TagCleanupWizard() {
       {error && (
         <div className="p-4 bg-red-500/10 border border-red-500/30 rounded-lg text-red-400">
           <strong>{tr("Fehler:")}</strong> {error}
+        </div>
+      )}
+
+      {ignoredIdsStatus === 'error' && (
+        <div className="p-4 bg-amber-500/10 border border-amber-500/30 rounded-lg text-amber-400 flex items-center justify-between gap-3">
+          <span>{tr("Die Ignorier-Liste konnte nicht geladen werden. Solange sie fehlt, ist das Löschen gesperrt, damit kein geschützter Tag gelöscht wird.")}</span>
+          <button onClick={loadIgnoredItemIds} className="btn btn-secondary flex-shrink-0">{tr("Erneut versuchen")}</button>
         </div>
       )}
 

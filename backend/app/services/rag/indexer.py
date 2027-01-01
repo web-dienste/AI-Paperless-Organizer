@@ -10,9 +10,10 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.database import async_session
 from app.models.rag import RagConfig, RagIndexingState
-from app.services.rag.embedding_service import EmbeddingService
+from app.services.rag.embedding_service import EmbeddingService, EmbeddingError
 from app.services.rag.chunking import ChunkingService
 from app.services.rag.search_engine import SearchEngine
+from app.services.ui_lang import ui_text
 
 logger = logging.getLogger(__name__)
 
@@ -85,7 +86,35 @@ class Indexer:
 
         try:
             client = await self._get_paperless_client()
+
+            embedding_service = EmbeddingService(
+                provider=config.embedding_provider,
+                model=config.embedding_model,
+                ollama_base_url=config.ollama_base_url,
+            )
+            provider_name = "OpenAI" if config.embedding_provider == "openai" else "Ollama"
+
+            if force:
+                # Ein kompletter Neuaufbau löscht zuerst den vorhandenen Index. Die Einbettung vorher
+                # einmal prüfen, damit ein nicht erreichbarer Anbieter keinen leeren Index hinterlässt.
+                try:
+                    await embedding_service.generate(["test"])
+                except EmbeddingError as e:
+                    raise RuntimeError(ui_text(
+                        f"Indexierung nicht gestartet: Die Einbettung über {provider_name} ist fehlgeschlagen (z. B. nicht erreichbar, belegt oder das Einbettungsmodell „{config.embedding_model}“ fehlt). Der vorhandene Index wurde nicht verändert. Technische Ursache: {e}",
+                        f"Indexing not started: embedding via {provider_name} failed (e.g. unreachable, busy or the embedding model “{config.embedding_model}” is missing). The existing index was not changed. Technical cause: {e}",
+                    )) from e
+
             self.search_engine.init_chroma(force=force)
+
+            if force:
+                # Sammlung und Schlüsselwort-Datei sind gerade geleert worden: Der Vermerk der
+                # indexierten Dokumente muss mit, sonst wird ein abgebrochener Neuaufbau nie fortgesetzt.
+                async with async_session() as db:
+                    state = await self._get_or_create_state(db)
+                    state.indexed_doc_ids = "[]"
+                    state.indexed_documents = 0
+                    await db.commit()
 
             already_indexed: Set[int] = set()
             if not force:
@@ -120,11 +149,14 @@ class Indexer:
                 state.indexed_documents = len(already_indexed)
                 await db.commit()
 
-            embedding_service = EmbeddingService(
-                provider=config.embedding_provider,
-                model=config.embedding_model,
-                ollama_base_url=config.ollama_base_url,
-            )
+            # Den gespeicherten Schlüsselwort-Bestand lesen, bevor der erste Stapel angehängt wird.
+            # Sonst speichert ein Lauf vor der ersten Chat-Frage nur die neu hinzugekommenen Dokumente.
+            if not self.search_engine.load_bm25_index():
+                raise RuntimeError(ui_text(
+                    "Indexierung nicht gestartet: Der gespeicherte Schlüsselwort-Index konnte nicht gelesen werden und würde sonst überschrieben. „Komplett neu indexieren“ baut ihn neu auf.",
+                    "Indexing not started: the stored keyword index could not be read and would otherwise be overwritten. “Fully re-index” rebuilds it.",
+                ))
+
             chunking_service = ChunkingService(
                 chunk_size=config.chunk_size,
                 chunk_overlap=config.chunk_overlap,
@@ -133,6 +165,8 @@ class Indexer:
             contextual_enabled = getattr(config, 'contextual_retrieval_enabled', False)
 
             batch_size = 50
+            batch_error: Optional[Exception] = None
+            added_any = False
             for i in range(0, len(documents), batch_size):
                 batch = documents[i:i + batch_size]
                 chunk_count = 0
@@ -170,16 +204,30 @@ class Indexer:
 
                     if all_chunks:
                         texts = [c["text"] for c in all_chunks]
-                        embeddings = await embedding_service.generate(texts)
+                        embeddings, not_embedded = await embedding_service.generate_for_index(texts)
+                        if not_embedded:
+                            # Der Dienst arbeitet, lehnt aber einzelne Abschnitte ab. Sie stehen mit einem
+                            # Null-Vektor in der Sammlung und sind nur über Schlüsselwörter auffindbar.
+                            logger.warning(
+                                f"{len(not_embedded)} chunk(s) could not be embedded and are searchable by keyword only; "
+                                f"document ids: {list(dict.fromkeys(all_chunks[p]['metadata'].get('document_id') for p in not_embedded))}"
+                            )
                         self.search_engine.add_chunks(all_chunks, embeddings, rebuild_bm25=False)
+                        # Die Datei im Gleichschritt mit der Datenbank halten: Ein Neustart mitten im
+                        # Lauf darf keine Stapel verlieren, die schon als indexiert vermerkt sind.
+                        self.search_engine.save_corpus()
+                        added_any = True
 
                     for doc in batch:
                         already_indexed.add(doc["id"])
 
                 except Exception as e:
                     logger.error(f"Error indexing batch {i}-{i+batch_size}: {e}", exc_info=True)
-                    for doc in batch:
-                        already_indexed.add(doc["id"])
+                    # Den Stapel nicht als indexiert vermerken und hier anhalten: Der nächste Lauf
+                    # verarbeitet genau diese Dokumente erneut (das Schreiben in die Sammlung
+                    # überschreibt gleiche Abschnitte, es entstehen keine Doppelten).
+                    batch_error = e
+                    break
 
                 async with async_session() as db:
                     state = await self._get_or_create_state(db)
@@ -191,8 +239,35 @@ class Indexer:
                 logger.info(f"Indexed {progress}/{len(documents)} documents ({len(already_indexed)} total, batch chunks: {chunk_count})")
                 await asyncio.sleep(0.1)
 
-            logger.info("Building BM25 index...")
-            self.search_engine.finalize_bm25()
+            if batch_error is None or added_any:
+                logger.info("Building BM25 index...")
+                self.search_engine.finalize_bm25()
+
+            if batch_error is not None:
+                done = len(already_indexed)
+                if isinstance(batch_error, EmbeddingError):
+                    message = ui_text(
+                        f"Indexierung angehalten: Die Einbettung über {provider_name} ist fehlgeschlagen (z. B. nicht erreichbar, belegt oder das Einbettungsmodell fehlt). Indexiert: {done} von {total} Dokumenten; die übrigen gelten nicht als indexiert. „Neue Dokumente indexieren“ setzt den Lauf fort. Technische Ursache: {batch_error}",
+                        f"Indexing paused: embedding via {provider_name} failed (e.g. unreachable, busy or the embedding model is missing). Indexed: {done} of {total} documents; the rest are not marked as indexed. “Index new documents” resumes the run. Technical cause: {batch_error}",
+                    )
+                else:
+                    message = ui_text(
+                        f"Indexierung angehalten: Ein Stapel konnte nicht verarbeitet werden. Indexiert: {done} von {total} Dokumenten; die übrigen gelten nicht als indexiert. „Neue Dokumente indexieren“ setzt den Lauf fort; bleibt der Fehler bestehen (z. B. nach einem Wechsel des Einbettungsmodells), hilft „Komplett neu indexieren“. Technische Ursache: {batch_error}",
+                        f"Indexing paused: a batch could not be processed. Indexed: {done} of {total} documents; the rest are not marked as indexed. “Index new documents” resumes the run; if the error persists (e.g. after changing the embedding model), use “Fully re-index”. Technical cause: {batch_error}",
+                    )
+                async with async_session() as db:
+                    state = await self._get_or_create_state(db)
+                    state.status = "error"
+                    state.total_documents = total
+                    state.indexed_documents = done
+                    state.indexed_doc_ids = json.dumps(list(already_indexed))
+                    state.error_message = message
+                    await db.commit()
+                logger.error(
+                    f"Indexing stopped after a failed batch: {done}/{total} documents indexed; "
+                    f"document ids of the failed batch: {[d['id'] for d in batch]}"
+                )
+                return
 
             async with async_session() as db:
                 state = await self._get_or_create_state(db)

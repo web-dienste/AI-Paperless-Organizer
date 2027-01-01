@@ -281,9 +281,12 @@ class OcrService:
             logger.info(f"Rotated to next Ollama URL: {self.get_current_url()}")
             print(f"[OCR] Switched to backup server: {self.get_current_url()}")
     
-    async def test_connection(self) -> Dict[str, Any]:
+    async def test_connection(self, quiet: bool = False) -> Dict[str, Any]:
         """Test connection to Ollama and check if the model is available.
         Attempts all configured URLs until one works.
+
+        quiet=True logs a failed attempt at DEBUG instead of WARNING. The watchdog
+        passes it: it tests on every cycle, and an offline host is a normal state there.
         """
         last_error = None
         for url in self.ollama_urls:
@@ -309,7 +312,10 @@ class OcrService:
                         "url": url
                     }
             except Exception as e:
-                logger.warning(f"Connection test failed for {url}: {e!r}")
+                logger.log(
+                    logging.DEBUG if quiet else logging.WARNING,
+                    f"Connection test failed for {url}: {e!r}",
+                )
                 if isinstance(e, httpx.TimeoutException):
                     reason = ui_text("keine Antwort (Zeitüberschreitung)", "no response (timeout)")
                 elif isinstance(e, httpx.ConnectError):
@@ -410,6 +416,10 @@ class OcrService:
             }
         
         # ── Generic size-based defaults (Qwen, etc.) ──
+        # num_predict ist in allen Größen 8192: Eine echte Seite braucht deutlich weniger.
+        # Schreibt ein Modell endlos weiter, endet die Ausgabe spätestens nach 8192 Tokens
+        # (ab 7b waren es 16384). Unter dem Zeitlimit von 300 s bleibt das nur, wenn das
+        # Modell mehr als rund 27 Tokens je Sekunde erzeugt.
         # render_dpi=400 gives high-quality source for downscaling (A4 @ 400 DPI = ~3307x4677px)
         # max_image_size controls the final pixel size sent to the model
         param_size = 0
@@ -442,7 +452,7 @@ class OcrService:
                 "max_image_size": 1344,
                 "render_dpi": 400,
                 "num_ctx": 16384,
-                "num_predict": 16384,
+                "num_predict": 8192,
                 "repeat_penalty": 1.3,
                 "temperature": 0.1,
             }
@@ -451,7 +461,7 @@ class OcrService:
                 "max_image_size": 1680,
                 "render_dpi": 400,
                 "num_ctx": 16384,
-                "num_predict": 16384,
+                "num_predict": 8192,
                 "repeat_penalty": 1.35,
                 "temperature": 0.1,
             }
@@ -460,7 +470,7 @@ class OcrService:
                 "max_image_size": 2016,
                 "render_dpi": 400,
                 "num_ctx": 32768,
-                "num_predict": 16384,
+                "num_predict": 8192,
                 "repeat_penalty": 1.1,
                 "temperature": 0.1,
             }
@@ -656,11 +666,37 @@ class OcrService:
 
         return '\n'.join(cleaned)
 
-    async def _ocr_single_image(self, image_bytes: bytes, page_num: int = 0, total_pages: int = 0, timeout: float = 300.0) -> str:
+    @staticmethod
+    def _is_truncated(result: dict, model_params: dict) -> bool:
+        """Prüft, ob Ollama an einer Grenze aufgehört hat statt am Ende der Seite.
+
+        Drei unabhängige Merkmale, eines genügt – die Erkennung hängt damit nicht
+        an einem einzelnen Antwortfeld:
+        - done_reason ist "length"
+        - die Ausgabe hat num_predict erreicht
+        - Eingabe und Ausgabe füllen das Kontextfenster num_ctx (fast) ganz
+        """
+        eval_count = result.get("eval_count") or 0
+        prompt_count = result.get("prompt_eval_count") or 0
+        num_predict = model_params.get("num_predict") or 0
+        num_ctx = model_params.get("num_ctx") or 0
+        if result.get("done_reason") == "length":
+            return True
+        if num_predict > 0 and eval_count >= num_predict:
+            return True
+        if num_ctx > 0 and prompt_count + eval_count >= num_ctx * 0.95:
+            return True
+        return False
+
+    async def _ocr_single_image(self, image_bytes: bytes, page_num: int = 0, total_pages: int = 0, timeout: float = 300.0, page_info: Optional[dict] = None) -> str:
         """Run OCR on a single prepared image bytes block.
         
         Uses model-specific parameters from get_model_params().
-        If a repetition loop is detected, retries with anti-loop parameters.
+        If a repetition loop is detected or the output was truncated, retries
+        once with the anti-table prompt.
+
+        page_info: optional dict. On return, page_info["truncated"] tells whether
+        the returned text was cut off at a limit. The return value stays a plain string.
         """
         image_b64 = base64.b64encode(image_bytes).decode("utf-8")
         prompt_text = self._build_ocr_prompt(page_num, total_pages)
@@ -675,9 +711,13 @@ class OcrService:
         # Detect repetition loop: if >60% of raw output was removed
         cleaned = text["_cleaned"] if isinstance(text, dict) else text
         loop_ratio = text.get("_loop_ratio", 0) if isinstance(text, dict) else 0
+        truncated = bool(text.get("_truncated")) if isinstance(text, dict) else False
         
-        if loop_ratio > 0.6:
-            print(f"[OCR] Loop detected ({loop_ratio:.0%} wasted). Retrying with anti-table prompt...")
+        if loop_ratio > 0.6 or truncated:
+            if truncated:
+                logger.info(f"OCR page {page_num}: output truncated, retrying with anti-table prompt")
+            else:
+                print(f"[OCR] Loop detected ({loop_ratio:.0%} wasted). Retrying with anti-table prompt...")
             retry_params = {**model_params}
             retry_params["num_predict"] = min(model_params["num_predict"], 4096)
             
@@ -692,17 +732,24 @@ class OcrService:
             if retry_text:
                 retry_cleaned = retry_text["_cleaned"] if isinstance(retry_text, dict) else retry_text
                 retry_ratio = retry_text.get("_loop_ratio", 0) if isinstance(retry_text, dict) else 0
+                retry_truncated = bool(retry_text.get("_truncated")) if isinstance(retry_text, dict) else False
                 
-                if len(retry_cleaned) > len(cleaned):
+                # Ein vollständiger zweiter Versuch ersetzt einen abgeschnittenen ersten,
+                # auch wenn er kürzer ist (eine Endlosausgabe ist immer länger).
+                # In allen anderen Fällen gewinnt wie bisher der längere Text.
+                if (truncated and not retry_truncated) or len(retry_cleaned) > len(cleaned):
                     print(f"[OCR] Anti-table retry improved: {len(cleaned)} -> {len(retry_cleaned)} chars (loop: {retry_ratio:.0%})")
-                    return retry_cleaned
+                    cleaned = retry_cleaned
+                    truncated = retry_truncated
                 else:
                     print(f"[OCR] Retry not better ({len(retry_cleaned)} vs {len(cleaned)} chars), keeping original")
         
+        if page_info is not None:
+            page_info["truncated"] = truncated
         return cleaned
     
     async def _run_ollama_ocr(self, image_b64: str, prompt_text: str, model_params: dict, timeout: float) -> dict | str | None:
-        """Execute a single Ollama OCR request. Returns dict with _cleaned, _raw, _loop_ratio."""
+        """Execute a single Ollama OCR request. Returns dict with _cleaned, _raw_len, _loop_ratio, _truncated."""
         name_lower = (self.model or "").lower()
         use_think_param = "qwen3" in name_lower
         
@@ -771,8 +818,14 @@ class OcrService:
                         print(f"[OCR] Repetition cleanup: {raw_len} -> {cleaned_len} chars ({loop_ratio:.0%} removed)")
                     
                     eval_count = result.get("eval_count", 0)
-                    if eval_count >= 8000:
-                        print(f"[OCR] WARNING: Token limit likely hit ({eval_count} tokens)")
+                    truncated = self._is_truncated(result, model_params)
+                    if truncated:
+                        logger.warning(
+                            f"OCR output truncated: done_reason={result.get('done_reason')!r}, "
+                            f"{result.get('prompt_eval_count', 0)} prompt + {eval_count} output tokens "
+                            f"(num_predict={model_params['num_predict']}, num_ctx={model_params['num_ctx']}), "
+                            f"{cleaned_len} chars"
+                        )
                     
                     if not text_content:
                         print(f"[OCR DEBUG] No text extracted. Keys: {list(message.keys())}")
@@ -787,7 +840,7 @@ class OcrService:
                     src = "thinking-fallback" if (not message.get("content", "").strip() and thinking_text) else "content"
                     print(f"[OCR] Success: {cleaned_len} chars, {eval_count} tokens from {src}")
                     
-                    return {"_cleaned": text_content, "_raw_len": raw_len, "_loop_ratio": loop_ratio}
+                    return {"_cleaned": text_content, "_raw_len": raw_len, "_loop_ratio": loop_ratio, "_truncated": truncated}
                     
             except Exception as e:
                 logger.warning(f"OCR failed at {url}: {e}")
@@ -997,6 +1050,7 @@ class OcrService:
         MAX_PAGE_RETRIES = 3
         full_text_parts = {}
         failed_pages = []
+        truncated_pages = []
 
         for i in range(total_pages):
             page_num = i + 1
@@ -1049,8 +1103,10 @@ class OcrService:
                     logger.info(msg)
                     print(f"[OCR] {msg}")
 
+                    page_info = {}
                     page_text = await self._ocr_single_image(
-                        prepared_bytes, page_num=page_num, total_pages=total_pages
+                        prepared_bytes, page_num=page_num, total_pages=total_pages,
+                        page_info=page_info
                     )
 
                     if not page_text or not page_text.strip():
@@ -1058,8 +1114,18 @@ class OcrService:
 
                     page_duration = time.time() - page_start
 
+                    page_truncated = bool(page_info.get("truncated"))
+                    if page_truncated:
+                        truncated_pages.append(page_num)
+                        logger.warning(
+                            f"OCR doc {document_id} page {page_num}/{total_pages}: still truncated "
+                            f"after retry ({len(page_text)} chars) - document needs review"
+                        )
+
                     # Success: save to DB
-                    if db_session:
+                    # Eine abgeschnittene Seite wird nicht zwischengespeichert: Ein Fortsetzungslauf
+                    # würde sie als fertige Seite wiederverwenden, und das Kennzeichen ginge verloren.
+                    if db_session and not page_truncated:
                         await self._save_page_result(
                             db_session, document_id, page_num, total_pages,
                             page_text, "done", attempt, page_duration
@@ -1098,9 +1164,11 @@ class OcrService:
         # Assemble result
         if failed_pages:
             ocr_page_progress[document_id]["status"] = "partial"
+            # Abgeschnittene Seiten zählen nicht mit, sie werden nicht zwischengespeichert
+            saved_pages = len(full_text_parts.keys() - truncated_pages)
             raise ValueError(
                 f"OCR fehlgeschlagen auf Seite(n) {failed_pages} von {total_pages}. "
-                f"{len(full_text_parts)}/{total_pages} Seiten gespeichert -- "
+                f"{saved_pages}/{total_pages} Seiten gespeichert -- "
                 f"erneuter Versuch wird die fertigen Seiten wiederverwenden."
             )
 
@@ -1119,6 +1187,7 @@ class OcrService:
             "old_content": old_content, "new_content": new_content,
             "old_length": len(old_content), "new_length": len(new_content),
             "ocr_duration": duration, "ocr_pages": total_pages,
+            "truncated_pages": truncated_pages,
         }
 
     async def _open_page_source(self, file_bytes: bytes, doc: dict, document_id: int, title: str):
@@ -1568,6 +1637,8 @@ class OcrService:
                     old_content = ocr_result.get("old_content", "")
                     ocr_duration = ocr_result.get("ocr_duration", 0)
                     ocr_pages = ocr_result.get("ocr_pages", 1)
+                    # Nur der Ollama-Weg meldet abgeschnittene Seiten; andere Anbieter liefern den Schlüssel nicht.
+                    truncated_pages = ocr_result.get("truncated_pages") or []
                     old_len = len(old_content) if old_content else 0
                     new_len = len(new_content) if new_content else 0
                     
@@ -1593,6 +1664,7 @@ class OcrService:
                                 
                                 if retry_content and retry_len > new_len:
                                     new_content = retry_content
+                                    truncated_pages = retry_result.get("truncated_pages") or []
                                     new_len = retry_len
                                     ocr_duration += retry_result.get("ocr_duration", 0)
                                     batch_state["log"].append(
@@ -1602,6 +1674,7 @@ class OcrService:
                                 elif retry_content:
                                     if retry_len >= new_len:
                                         new_content = retry_content
+                                        truncated_pages = retry_result.get("truncated_pages") or []
                                         new_len = retry_len
                                     ocr_duration += retry_result.get("ocr_duration", 0)
                                     batch_state["log"].append(
@@ -1637,7 +1710,8 @@ class OcrService:
                                     "ratio": ratio,
                                     "suggest_keep_original": suggest_keep_original,
                                     "timestamp": time.strftime("%Y-%m-%dT%H:%M:%S"),
-                                    "retried": True
+                                    "retried": True,
+                                    "truncated_pages": truncated_pages
                                 })
                                 save_review_queue(queue)
                                 # SET OCRPRUEFEN TAG
@@ -1659,6 +1733,52 @@ class OcrService:
                                 )
                                 print(f"[OCR] Retry fixed quality for {doc_id}: {new_len} chars now passes threshold")
                         
+                        if truncated_pages and not needs_review:
+                            # Mindestens eine Seite endete auch im zweiten Versuch an einer Grenze.
+                            # Der Text geht in die Prüfliste statt nach Paperless.
+                            needs_review = True
+                            pages_str = ", ".join(str(p) for p in truncated_pages)
+                            ratio = round(new_len / old_len * 100) if old_len > 0 else 0
+                            logger.warning(
+                                f"OCR doc {doc_id}: page(s) {pages_str} truncated - "
+                                f"sent to review queue, nothing written to Paperless"
+                            )
+                            batch_state["log"].append(
+                                ui_text(f"⚠️ {doc_title}: Seite(n) {pages_str} abgeschnitten (Ausgabegrenze des Modells erreicht) "
+                                f"→ In Prüfliste, nichts nach Paperless geschrieben",
+                                f"⚠️ {doc_title}: page(s) {pages_str} truncated (model output limit reached) "
+                                f"→ added to review queue, nothing written to Paperless")
+                            )
+                            # Ein früherer Eintrag desselben Dokuments wird ersetzt: Ließ sich der Tag
+                            # nicht setzen, kommt das Dokument im nächsten Durchlauf erneut hier an.
+                            queue = [q for q in load_review_queue() if q.get("document_id") != doc_id]
+                            queue.append({
+                                "document_id": doc_id,
+                                "title": doc_title,
+                                "old_content": old_content,
+                                "new_content": new_content,
+                                "old_length": old_len,
+                                "new_length": new_len,
+                                "ratio": ratio,
+                                "suggest_keep_original": False,
+                                "timestamp": time.strftime("%Y-%m-%dT%H:%M:%S"),
+                                "retried": True,
+                                "truncated_pages": truncated_pages
+                            })
+                            save_review_queue(queue)
+                            try:
+                                add_t = [ocrreview_tag_id] if ocrreview_tag_id else []
+                                rem_t = [runocr_tag_id] if runocr_tag_id and remove_runocr_tag else []
+                                if add_t or rem_t:
+                                    await paperless_client.bulk_update_documents(
+                                        document_ids=[doc_id],
+                                        add_tags=add_t if add_t else None,
+                                        remove_tags=rem_t if rem_t else None
+                                    )
+                                    batch_state["log"].append(ui_text(f"🏷️ Tag 'ocrpruefen' an {doc_title} gehängt.", f"🏷️ Tag 'ocrpruefen' added to {doc_title}."))
+                            except Exception as tag_err:
+                                logger.error(f"Failed to set ocrpruefen tag for {doc_id}: {tag_err}")
+
                         if not needs_review:
                             # Reset error counter on success (transient errors should not accumulate)
                             reset_ocr_error(doc_id)
@@ -1791,6 +1911,14 @@ class OcrService:
         _ocrpruefen_tag = None
         _ocrerror_tag = None
 
+        # Erreichbarkeit von Ollama laut letzter Prüfung (None = noch nicht geprüft).
+        # Gemeldet wird nur der Wechsel, nicht jeder Zyklus.
+        ollama_online = None
+        offline_since = None
+        # True, solange eine vordere Adresse ausfällt und eine spätere einspringt;
+        # während eines Komplettausfalls bleibt der letzte Wert stehen.
+        partial_outage = False
+
         async def _get_exclude_tag_ids():
             nonlocal _ocrfinish_tag, _ocrpruefen_tag, _ocrerror_tag
             try:
@@ -1816,19 +1944,37 @@ class OcrService:
                     reason = "Batch" if batch_state["running"] else "Single-OCR" if single_ocr_running else f"Ollama belegt ({ollama_holder()})"
                     logger.info(f"Watchdog: {reason} aktiv, ueberspringe diesen Zyklus")
                 else:
-                    logger.info("Watchdog checking for new documents...")
-                    print(f"[OCR] Watchdog check at {datetime.now().isoformat()}")
+                    logger.debug("Watchdog checking for new documents...")
 
                     should_run = True
 
                     # Preflight: if Ollama (often a laptop) is unreachable, skip the whole
                     # cycle. Running now would fail every page and burn the 3-strike budget,
                     # permanently benching documents for a purely transient outage.
-                    conn = await self.test_connection()
+                    # Leise nur, solange der Ausfall (aller oder nur der vorderen Adressen) schon
+                    # bekannt ist: Die Ursache steht damit einmal je Ausfall als WARNING im Log.
+                    conn = await self.test_connection(quiet=(ollama_online is False or partial_outage))
+                    if not conn.get("connected") and ollama_online and partial_outage:
+                        # Jetzt ist auch die eingesprungene Adresse weg: einmal laut wiederholen,
+                        # sonst fehlt deren Ursache im Log.
+                        conn = await self.test_connection()
                     if not conn.get("connected"):
-                        logger.info("Watchdog: Ollama nicht erreichbar (Host/Notebook offline?) – Zyklus übersprungen, keine Dokumente werden als fehlerhaft markiert")
+                        if ollama_online is not False:
+                            ollama_online = False
+                            offline_since = time.time()
+                            logger.info(
+                                f"Watchdog: Ollama not reachable ({', '.join(self.ollama_urls)}) - paused until "
+                                f"the host is back, no documents are counted as failed"
+                            )
+                        else:
+                            logger.debug("Watchdog: Ollama still not reachable - cycle skipped")
                         should_run = False
                     else:
+                        if ollama_online is False:
+                            minutes = round((time.time() - offline_since) / 60) if offline_since else 0
+                            logger.info(f"Watchdog: Ollama reachable again after {minutes} min - resuming")
+                        ollama_online = True
+                        partial_outage = conn.get("url") != self.ollama_urls[0]
                         # Periodically give permanently-failed (ocrfehler) docs another try,
                         # in case the earlier failure was transient (host had been offline).
                         last_retry = watchdog_state.get("last_failed_retry")

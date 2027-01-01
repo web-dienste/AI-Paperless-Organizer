@@ -570,9 +570,9 @@ function SourceCard({
         )}
       </div>
 
-      {source.last_error && (
+      {(source.last_error || source.last_status === 'error') && (
         <div className="mt-2 px-3 py-2 bg-red-950/30 border border-red-800/40 rounded-lg text-xs text-red-400">
-          {source.last_error}
+          {source.last_error || tr("Die letzte Synchronisation ist fehlgeschlagen, es liegt aber kein Fehlertext vor. Meist hat die Quelle dann nicht rechtzeitig geantwortet (Zeitüberschreitung).")}
         </div>
       )}
     </div>

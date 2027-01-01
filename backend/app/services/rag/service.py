@@ -62,22 +62,26 @@ class RAGService:
         embed_service = await self._get_embedding_service(config)
 
         # Use Ollama lock for query embedding so OCR doesn't block us indefinitely
-        if embed_service.provider == "ollama":
-            acquired = await ollama_lock.acquire("rag_embed", timeout=180)
-            try:
+        query_embedding = None
+        try:
+            if embed_service.provider == "ollama":
+                acquired = await ollama_lock.acquire("rag_embed", timeout=180)
+                try:
+                    query_embeddings = await embed_service.generate([query])
+                finally:
+                    if acquired:
+                        ollama_lock.release("rag_embed")
+            else:
                 query_embeddings = await embed_service.generate([query])
-            finally:
-                if acquired:
-                    ollama_lock.release("rag_embed")
-        else:
-            query_embeddings = await embed_service.generate([query])
-
-        if not query_embeddings or not query_embeddings[0]:
-            return []
+            if query_embeddings and query_embeddings[0]:
+                query_embedding = query_embeddings[0]
+        except Exception as e:
+            # Einbettung nicht verfügbar: auf die Schlüsselwortsuche zurückfallen, statt den Chat scheitern zu lassen
+            logger.warning(f"Query embedding failed, using keyword search only: {e}")
 
         results = await self.search_engine.hybrid_search(
             query=query,
-            query_embedding=query_embeddings[0],
+            query_embedding=query_embedding,
             limit=limit,
             filters=filters,
         )

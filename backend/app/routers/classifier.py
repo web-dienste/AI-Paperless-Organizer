@@ -346,6 +346,8 @@ async def get_next_unclassified(
             "page_size": BATCH,
             "page": page,
             "ordering": "id",
+            # Nur die Felder, die unten gelesen werden (id und title) – sonst kommt der Volltext mit.
+            "fields": "id,title",
         }
         if after_id:
             params["id__gt"] = after_id
@@ -1159,9 +1161,12 @@ async def _auto_classify_loop():
                 found_any = False
                 page = 1
                 while _auto_classify_state["enabled"] and not ollama_offline:
+                    # Nur die Felder abrufen, die diese Schleife aus dem Listeneintrag liest
+                    # (id und tags) – ohne Feldauswahl liefert Paperless jedes Dokument samt
+                    # Volltext. Wer unten ein weiteres Feld aus doc liest, muss es hier ergänzen.
                     result = await client._request(
                         "GET", "/documents/",
-                        params={"page_size": 50, "page": page, "ordering": "id"},
+                        params={"page_size": 250, "page": page, "ordering": "id", "fields": "id,tags"},
                     )
                     if not result:
                         break

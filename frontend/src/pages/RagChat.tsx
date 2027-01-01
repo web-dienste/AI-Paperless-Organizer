@@ -404,6 +404,9 @@ export default function RagChat() {
               {indexStatus.chunks_in_index > 0 && (
                 <div className="text-surface-500">{indexStatus.chunks_in_index}{tr(" Chunks im Index")}</div>
               )}
+              {indexStatus.status === 'error' && indexStatus.error_message && (
+                <div className="text-red-400 break-words max-h-40 overflow-y-auto">{indexStatus.error_message}</div>
+              )}
               {indexStatus.status === 'indexing' && (
                 <div className="w-full bg-surface-700 rounded-full h-1.5 mt-1">
                   <div

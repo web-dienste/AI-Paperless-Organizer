@@ -186,6 +186,9 @@ const en: Record<string, string> = {
   "Zusammenführen...": "Merging...",
   "Zusammenführen (": "Merge (",
   " Einträge)": " entries)",
+  "Zusammenführen nicht abgeschlossen": "Merge not completed",
+  "Der Server hat nicht wie erwartet geantwortet: {detail}": "The server did not respond as expected: {detail}",
+  "Ob schon etwas geändert wurde, ist offen – der Vorgang kann auf dem Server noch laufen. Bitte die Liste aktualisieren und prüfen, bevor du es erneut versuchst.": "It is unclear whether anything has been changed yet – the operation may still be running on the server. Please refresh the list and check before you try again.",
   "Ignorieren": "Ignore",
 
   // --- Tag Cleanup Wizard ---
@@ -277,6 +280,7 @@ const en: Record<string, string> = {
   "Ignoriert am ": "Ignored on ",
   "Von Ignorier-Liste entfernen": "Remove from ignore list",
   "Keine ignorierten Tags": "No ignored tags",
+  "Die Ignorier-Liste konnte nicht geladen werden. Solange sie fehlt, ist das Löschen gesperrt, damit kein geschützter Tag gelöscht wird.": "The ignore list could not be loaded. Deleting is disabled until it is available, so that no protected tag gets deleted.",
 
   // --- Einstellungen ---
   "Verbindung erfolgreich! API gefunden: {url}": "Connection successful! API found: {url}",
@@ -498,6 +502,7 @@ const en: Record<string, string> = {
   "Anwenden": "Apply",
   "Anwenden & Nächste Prüfung": "Apply & Next Review",
   "Anwenden & Weiter": "Apply & Next",
+  "Im Eingabefeld steht nicht mehr dieses Dokument. Angewendet wird auf Dokument #{id}, für das dieses Ergebnis erstellt wurde.": "The input field no longer shows this document. The result will be applied to document #{id}, the one it was created for.",
   " Dokument-Vorschau": " Document Preview",
   "Vorschau Dokument {documentId}": "Preview document {documentId}",
   "PDF in neuem Tab": "PDF in new tab",
@@ -925,6 +930,8 @@ const en: Record<string, string> = {
   "Alles geprüft! 🎉": "All reviewed! 🎉",
   "Keine Dokumente in der Warteschlange.": "No documents in the queue.",
   "Original empfohlen": "Original recommended",
+  "Seite(n) {pages} unvollständig": "Page(s) {pages} incomplete",
+  "Auf diesen Seiten endete die Ausgabe des Modells an der Ausgabegrenze. Der neue Text ist dort wahrscheinlich unvollständig.": "On these pages the model output stopped at the output limit. The new text is probably incomplete there.",
   " vs ": " vs ",
   "Dokument erneut per Einzel-OCR prüfen": "Check document again with Single OCR",
   "Neu-OCR": "Re-OCR",
@@ -1152,6 +1159,7 @@ const en: Record<string, string> = {
   "Fehler beim Löschen: {error}": "Error while deleting: {error}",
   "Synchronisation abgeschlossen:\n{imported} importiert, {skipped} übersprungen, {errors} Fehler": "Sync complete:\n{imported} imported, {skipped} skipped, {errors} errors",
   "Fehler bei Synchronisation: {error}": "Sync error: {error}",
+  "Die letzte Synchronisation ist fehlgeschlagen, es liegt aber kein Fehlertext vor. Meist hat die Quelle dann nicht rechtzeitig geantwortet (Zeitüberschreitung).": "The last sync failed, but no error text is available. Usually the source did not respond in time (timeout).",
   "Bitte erst speichern, dann testen.": "Please save first, then test.",
   "Lade Cloud-Import…": "Loading Cloud Import…",
   "Dokumente aus WebDAV, Google Drive, OneDrive oder lokalen Ordnern importieren": "Import documents from WebDAV, Google Drive, OneDrive or local folders",

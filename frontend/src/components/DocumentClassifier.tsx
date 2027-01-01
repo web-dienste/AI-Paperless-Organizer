@@ -21,6 +21,8 @@ export default function DocumentClassifier() {
   const [documentId, setDocumentId] = useState<string>('')
   const [classifying, setClassifying] = useState(false)
   const [result, setResult] = useState<api.ClassificationResult | null>(null)
+  // Dokument, für das das angezeigte Ergebnis erstellt wurde (unabhängig vom Eingabefeld)
+  const [resultDocId, setResultDocId] = useState<number | null>(null)
   const [applying, setApplying] = useState(false)
   const [applied, setApplied] = useState(false)
   const [applyingAndNext, setApplyingAndNext] = useState(false)
@@ -43,6 +45,9 @@ export default function DocumentClassifier() {
   const [paperlessStoragePaths, setPaperlessStoragePaths] = useState<any[]>([])
   const tagSearchRef = useRef<HTMLInputElement>(null)
   const resultRef = useRef<HTMLDivElement>(null)
+  // Steigt, wenn eine Analyse startet oder ein gespeichertes Ergebnis geöffnet wird.
+  // Eine Analyse-Antwort wird nur übernommen, wenn der Stand seit ihrem Start gleich geblieben ist.
+  const resultSeqRef = useRef(0)
 
   // Settings tab state
   const [settingsSaving, setSettingsSaving] = useState(false)
@@ -153,11 +158,14 @@ export default function DocumentClassifier() {
   }
 
   const handleClassify = async () => {
+    // Keine zweite Analyse, solange eine läuft oder "Anwenden & Weiter" arbeitet
+    if (classifying || applyingAndNext) return
     const docId = parseInt(documentId)
     if (!docId || docId <= 0) return
 
     setClassifying(true)
     setResult(null)
+    setResultDocId(null)
     setApplied(false)
     setReviewMode(false)
     // Load Paperless items for editing if not yet loaded
@@ -165,12 +173,17 @@ export default function DocumentClassifier() {
     if (paperlessStoragePaths.length === 0) {
       api.getStoragePathsFromPaperless().then(setPaperlessStoragePaths).catch(() => {})
     }
+    const seq = ++resultSeqRef.current
     try {
       const res = await api.classifyDocument(docId)
+      // Inzwischen wurde ein anderes Ergebnis geöffnet: diese Antwort verwerfen
+      if (seq !== resultSeqRef.current) return
       setResult(res)
+      setResultDocId(docId)
       initEditState(res)
       setTimeout(() => resultRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' }), 100)
     } catch (e: any) {
+      if (seq !== resultSeqRef.current) return
       const errRes: api.ClassificationResult = {
         title: null, tags: [], tags_new: [], existing_tags: [],
         existing_correspondent: null, existing_document_type: null,
@@ -182,16 +195,17 @@ export default function DocumentClassifier() {
         error: e.message || tr("Unbekannter Fehler"),
       }
       setResult(errRes)
+      setResultDocId(docId)
     } finally {
       setClassifying(false)
     }
   }
 
   const handleApply = async () => {
-    if (!result || result.error || !documentId) return
+    if (!result || result.error || resultDocId === null) return
     setApplying(true)
     try {
-      await api.applyClassification(parseInt(documentId), {
+      await api.applyClassification(resultDocId, {
         title: editTitle || result.title,
         tags: [...editTags, ...editExistingTags],
         correspondent: editCorrespondent || result.correspondent,
@@ -206,7 +220,7 @@ export default function DocumentClassifier() {
       // Refresh Paperless lists so new tags/correspondents appear immediately
       loadPaperlessItems()
       // Always remove from review queue (regardless of review mode)
-      const currentId = parseInt(documentId)
+      const currentId = resultDocId
       setReviewQueue(prev => prev.filter(e => e.document_id !== currentId))
       // Also refresh the queue from backend to ensure consistency
       loadReviewQueue()
@@ -218,10 +232,10 @@ export default function DocumentClassifier() {
   }
 
   const handleApplyAndNext = async () => {
-    if (!result || result.error || !documentId) return
+    if (!result || result.error || resultDocId === null) return
     setApplyingAndNext(true)
     setNextStatus(tr("Wende Klassifizierung an..."))
-    const currentId = parseInt(documentId)
+    const currentId = resultDocId
     try {
       // 1. Apply current classification
       await api.applyClassification(currentId, {
@@ -270,6 +284,7 @@ export default function DocumentClassifier() {
         const nextRes = nextEntry.result_json as api.ClassificationResult
         setDocumentId(String(nextEntry.document_id))
         setResult(nextRes)
+        setResultDocId(nextEntry.document_id)
         initEditState(nextRes)
         setApplied(false)
         setApplyingAndNext(false)
@@ -289,17 +304,22 @@ export default function DocumentClassifier() {
         setNextStatus(tr("Lade Dokument #{document_id}...", { document_id: next.document_id }))
         setDocumentId(String(next.document_id))
         setResult(null)
+        setResultDocId(null)
         setApplied(false)
         setApplyingAndNext(false)
 
         setClassifying(true)
         setNextStatus('')
+        const seq = ++resultSeqRef.current
         try {
           const res = await api.classifyDocument(next.document_id)
+          if (seq !== resultSeqRef.current) return
           setResult(res)
+          setResultDocId(next.document_id)
           initEditState(res)
           setTimeout(() => resultRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' }), 100)
         } catch (e: any) {
+          if (seq !== resultSeqRef.current) return
           const errRes: api.ClassificationResult = {
             title: null, tags: [], tags_new: [], existing_tags: [],
             existing_correspondent: null, existing_document_type: null,
@@ -311,6 +331,7 @@ export default function DocumentClassifier() {
             error: e.message || tr("Unbekannter Fehler"),
           }
           setResult(errRes)
+          setResultDocId(next.document_id)
         } finally {
           setClassifying(false)
         }
@@ -469,6 +490,7 @@ export default function DocumentClassifier() {
   }
 
   const handleBenchmark = async () => {
+    if (benchmarkRunning) return
     const docId = parseInt(benchmarkDocId)
     if (!docId || docId <= 0 || benchSlots.length < 2) return
     setBenchmarkRunning(true)
@@ -626,8 +648,11 @@ export default function DocumentClassifier() {
   const openHistoryEntry = (entry: api.ClassificationHistoryEntry) => {
     if (!entry.result_json) return
     const res = entry.result_json as api.ClassificationResult
+    // Eine noch laufende Analyse darf dieses Ergebnis nicht überschreiben
+    resultSeqRef.current++
     setDocumentId(String(entry.document_id))
     setResult(res)
+    setResultDocId(entry.document_id)
     setApplied(entry.status === 'applied')
     setReviewMode(entry.status === 'review')
     initEditState(res)
@@ -743,7 +768,7 @@ export default function DocumentClassifier() {
               />
               <button
                 onClick={handleClassify}
-                disabled={classifying || !documentId}
+                disabled={classifying || applyingAndNext || !documentId}
                 className="btn btn-primary flex items-center gap-2"
               >
                 {classifying ? (
@@ -782,7 +807,7 @@ export default function DocumentClassifier() {
           )}
 
           {/* Result + Preview side by side */}
-          {result && (
+          {result && resultDocId !== null && (
             <div ref={resultRef} className="grid grid-cols-1 lg:grid-cols-5 gap-6">
               {/* Left: Classification results (editable) */}
               <div className="lg:col-span-3 card p-6 space-y-5">
@@ -800,6 +825,7 @@ export default function DocumentClassifier() {
                     <div className="flex items-center justify-between">
                       <div className="flex items-center gap-2">
                         <h2 className="text-lg font-semibold text-surface-100">{tr("Vorschlaege")}</h2>
+                        <span className="text-sm text-surface-500">#{resultDocId}</span>
                         <span className="text-xs text-surface-500 bg-surface-800 px-2 py-0.5 rounded-full flex items-center gap-1">
                           <Pencil className="w-2.5 h-2.5" />{tr(" bearbeitbar")}</span>
                       </div>
@@ -827,7 +853,7 @@ export default function DocumentClassifier() {
                         >{tr("Zuruecksetzen")}</button>
                         <button
                           onClick={handleClassify}
-                          disabled={classifying}
+                          disabled={classifying || applyingAndNext}
                           className="flex items-center gap-1 text-xs text-amber-400 hover:text-amber-300 disabled:opacity-50"
                           title={tr("Dokument erneut analysieren")}
                         >
@@ -1135,6 +1161,13 @@ export default function DocumentClassifier() {
                           {nextStatus}
                         </div>
                       )}
+                      {/* Hinweis, wenn das Eingabefeld nicht (mehr) zum angezeigten Ergebnis passt */}
+                      {!applied && parseInt(documentId) !== resultDocId && (
+                        <div className="flex items-start gap-2 text-xs text-amber-300 bg-amber-500/10 border border-amber-500/20 rounded-lg px-3 py-2">
+                          <AlertCircle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
+                          <span>{tr("Im Eingabefeld steht nicht mehr dieses Dokument. Angewendet wird auf Dokument #{id}, für das dieses Ergebnis erstellt wurde.", { id: resultDocId })}</span>
+                        </div>
+                      )}
                       <div className="flex justify-end gap-2">
                         {applied && !applyingAndNext ? (
                           <div className="flex items-center gap-2 text-emerald-400 text-sm">
@@ -1153,7 +1186,7 @@ export default function DocumentClassifier() {
                               )}{tr("Anwenden")}</button>
                             <button
                               onClick={handleApplyAndNext}
-                              disabled={applying || applyingAndNext}
+                              disabled={applying || applyingAndNext || (classifying && !reviewMode)}
                               className="btn btn-primary flex items-center gap-2 text-sm"
                             >
                               {applyingAndNext ? (
@@ -1180,16 +1213,16 @@ export default function DocumentClassifier() {
                   <FileText className="w-4 h-4" />{tr(" Dokument-Vorschau")}</h3>
                 <div className="rounded-lg overflow-hidden bg-surface-900 border border-surface-700/50 flex-1 min-h-[600px] relative">
                   <embed
-                    src={`${api.getClassifierDocumentPreviewUrl(parseInt(documentId))}#toolbar=0&navpanes=0&view=FitH`}
+                    src={`${api.getClassifierDocumentPreviewUrl(resultDocId)}#toolbar=0&navpanes=0&view=FitH`}
                     type="application/pdf"
-                    title={tr("Vorschau Dokument {documentId}", { documentId: documentId })}
+                    title={tr("Vorschau Dokument {documentId}", { documentId: resultDocId })}
                     className="w-full h-full min-h-[600px] border-0 absolute inset-0"
                     style={{ background: '#fff' }}
                   />
                   {/* Fallback-Link immer sichtbar */}
                   <div className="absolute bottom-3 right-3 z-10">
                     <a
-                      href={api.getClassifierDocumentPreviewUrl(parseInt(documentId))}
+                      href={api.getClassifierDocumentPreviewUrl(resultDocId)}
                       target="_blank"
                       rel="noopener noreferrer"
                       className="px-3 py-1.5 bg-surface-800/90 hover:bg-surface-700 text-surface-300 hover:text-white rounded-lg text-xs transition-colors border border-surface-600/50 backdrop-blur-sm"
@@ -2794,8 +2827,10 @@ export default function DocumentClassifier() {
                     <button
                       key={entry.id}
                       onClick={() => {
+                        resultSeqRef.current++
                         setDocumentId(String(entry.document_id))
                         setResult(rj as api.ClassificationResult)
+                        setResultDocId(entry.document_id)
                         initEditState(rj as api.ClassificationResult)
                         setApplied(false)
                         setReviewMode(true)

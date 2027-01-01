@@ -226,7 +226,7 @@ class OpenAIToolCallingProvider(BaseClassifierProvider):
         except Exception as e:
             logger.error(f"OpenAI classification failed: {e}", exc_info=True)
             return ClassificationResult(
-                error=str(e),
+                error=str(e) or type(e).__name__,
                 tokens_input=total_input_tokens,
                 tokens_output=total_output_tokens,
                 duration_seconds=time.time() - start_time,

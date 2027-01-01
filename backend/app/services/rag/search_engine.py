@@ -38,6 +38,10 @@ class SearchEngine:
         self.semantic_weight = semantic_weight
         self._bm25 = None
         self._corpus_chunks: List[Dict[str, Any]] = []
+        # Wahr, sobald die gespeicherte Abschnittsliste in diesem Prozess gelesen (oder bewusst
+        # verworfen) wurde. Sie darf kein zweites Mal gelesen werden: Das würde die Liste im
+        # Speicher ersetzen, während ein Indexlauf gerade daran anhängt.
+        self._corpus_loaded = False
         self._chroma_collection = None
         self._chroma_client = None
 
@@ -54,6 +58,13 @@ class SearchEngine:
             except Exception:
                 pass
             self._corpus_chunks = []
+            # Der alte BM25-Index zeigt noch auf Positionen der alten Liste: ebenfalls verwerfen,
+            # sonst greift eine Frage während des Neuaufbaus auf falsche Positionen zu (IndexError).
+            self._bm25 = None
+            # Die gespeicherte Datei gehört zur gelöschten Sammlung. Leeren und nicht wieder lesen,
+            # damit weder eine Frage während des Neuaufbaus noch ein Neustart sie zurückholt.
+            self._corpus_loaded = True
+            self.save_corpus()
             logger.info("BM25 corpus cleared for force re-index")
         self._chroma_collection = self._chroma_client.get_or_create_collection(
             name="paperless_documents",
@@ -113,26 +124,53 @@ class SearchEngine:
             return
         tokenized = [self._tokenize(c["text"]) for c in self._corpus_chunks]
         self._bm25 = BM25Okapi(tokenized)
+        self._write_index_file(self._bm25)
+
+    def _write_index_file(self, bm25):
+        """Schreibt das Paar (bm25, Abschnittsliste) nach bm25_index.pkl.
+
+        Geht über eine Hilfsdatei mit anschließendem Umbenennen, damit ein abgebrochener
+        Schreibvorgang nie eine halbe Indexdatei hinterlässt. Der Aufbau der Datei ist unverändert."""
         bm25_path = os.path.join(DATA_DIR, "bm25_index.pkl")
+        tmp_path = bm25_path + ".tmp"
         try:
             os.makedirs(DATA_DIR, exist_ok=True)
-            with open(bm25_path, "wb") as f:
-                pickle.dump((self._bm25, self._corpus_chunks), f)
+            with open(tmp_path, "wb") as f:
+                pickle.dump((bm25, self._corpus_chunks), f)
+            os.replace(tmp_path, bm25_path)
         except Exception as e:
             logger.warning(f"Could not persist BM25 index: {e}")
 
-    def load_bm25_index(self):
+    def save_corpus(self):
+        """Speichert die Abschnittsliste, ohne BM25 neu zu bauen (günstig, nach jedem Stapel benutzt).
+
+        Das erste Element des gespeicherten Paars ist hier None; beim Laden wird es ohnehin
+        verworfen und BM25 aus der Liste neu gebaut."""
+        self._write_index_file(None)
+
+    def load_bm25_index(self) -> bool:
+        """Liest die gespeicherte Abschnittsliste, höchstens einmal je Prozess.
+
+        Gibt nur dann False zurück, wenn eine Indexdatei existiert, aber nicht gelesen werden
+        konnte. Der Aufrufer darf dann nichts an die Liste im Speicher anhängen: Das nächste
+        Speichern würde den gespeicherten Index durch nur die neuen Dokumente ersetzen."""
+        if self._corpus_loaded:
+            return True
         bm25_path = os.path.join(DATA_DIR, "bm25_index.pkl")
-        if os.path.exists(bm25_path):
-            try:
-                with open(bm25_path, "rb") as f:
-                    loaded = pickle.load(f)
-                _, self._corpus_chunks = loaded
-                # Always rebuild BM25 from raw corpus so stopword changes take effect
-                self._rebuild_bm25()
-                logger.info(f"BM25 index loaded + rebuilt: {len(self._corpus_chunks)} chunks")
-            except Exception as e:
-                logger.warning(f"Could not load BM25 index: {e}")
+        if not os.path.exists(bm25_path):
+            self._corpus_loaded = True
+            return True
+        try:
+            with open(bm25_path, "rb") as f:
+                loaded = pickle.load(f)
+            _, self._corpus_chunks = loaded
+            self._corpus_loaded = True
+            # Always rebuild BM25 from raw corpus so stopword changes take effect
+            self._rebuild_bm25()
+            logger.info(f"BM25 index loaded + rebuilt: {len(self._corpus_chunks)} chunks")
+        except Exception as e:
+            logger.warning(f"Could not load BM25 index: {e}")
+        return self._corpus_loaded
 
     @staticmethod
     def _tokenize(text: str) -> List[str]:
@@ -188,13 +226,14 @@ class SearchEngine:
     async def hybrid_search(
         self,
         query: str,
-        query_embedding: List[float],
+        query_embedding: Optional[List[float]],
         limit: int = 5,
         filters: Optional[Dict[str, Any]] = None,
     ) -> List[SearchResult]:
         # Fetch more candidates for better recall; BM25 uses doc-level aggregation internally
         fetch_k = limit * 10
-        semantic_results = self._semantic_search(query_embedding, fetch_k, filters)
+        # Ohne Einbettung (Anbieter nicht erreichbar) nur Schlüsselwortsuche
+        semantic_results = self._semantic_search(query_embedding, fetch_k, filters) if query_embedding else []
         bm25_results = self._bm25_search(query, fetch_k)
 
         if semantic_results and len(semantic_results) >= 2:

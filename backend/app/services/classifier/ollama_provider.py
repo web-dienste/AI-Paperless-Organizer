@@ -597,8 +597,10 @@ class OllamaMultiCallProvider(BaseClassifierProvider):
                     result.debug_info["verification_corrections"] = None
 
         except Exception as e:
-            logger.error(f"Ollama classification failed: {e}", exc_info=True)
-            result.error = str(e)
+            # Bei einer Zeitüberschreitung ist str(e) leer. Ein leerer Fehlertext gilt in der
+            # weiteren Verarbeitung als "kein Fehler", und das Teilergebnis würde angewendet.
+            logger.error(f"Ollama classification failed: {e!r}", exc_info=True)
+            result.error = str(e) or type(e).__name__
 
         await self._unload_model()
 
@@ -842,7 +844,7 @@ class OllamaMultiCallProvider(BaseClassifierProvider):
                 )
                 logger.info(f"Ollama model '{self.model}' unloaded from GPU")
         except Exception as e:
-            logger.warning(f"Could not unload Ollama model: {e}")
+            logger.warning(f"Could not unload Ollama model: {e!r}")
 
     def _parse_json(self, text: str) -> Any:
         """Extract JSON from LLM response with aggressive fallbacks."""

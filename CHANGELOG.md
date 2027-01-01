@@ -4,6 +4,18 @@ Alle wichtigen Änderungen an AI Paperless Organizer.
 
 ---
 
+## 2027-01-01
+
+### Fehler aus einer Durchsicht behoben
+- **Klassifizierer, automatischer Lauf**: Antwortete die KI nicht rechtzeitig, galt das Dokument trotzdem als erledigt, und das unvollständige Ergebnis landete in Paperless. Jetzt zählt das als Fehler, auch in der Einzelanalyse. Der Lauf versucht ein solches Dokument in jedem Durchgang erneut, solange Ollama erreichbar ist; ein Tag aus „Dokumente mit diesen Tags überspringen“ nimmt es aus dem Lauf. Früher so durchgelaufene Dokumente holt der Lauf nicht von selbst nach. Außerdem lädt er aus Paperless nur noch Nummer und Tags statt aller Dokumente samt Text.
+- **Klassifizierer, „Anwenden“**: Die Vorschläge gehen immer an das Dokument, für das sie erstellt wurden, auch wenn im Eingabefeld inzwischen eine andere Nummer steht. Ein Hinweis zeigt das an.
+- **Texterkennung mit Ollama**: Endet die Ausgabe des Modells mitten in einer Seite, wird die Seite einmal wiederholt. Bleibt sie unvollständig, kommt das Dokument beim Stapellauf und beim Watchdog mit Angabe der Seiten in die Prüfliste, statt abgeschnittenen Text nach Paperless zu schreiben. Die Ausgabegrenze je Seite ist jetzt bei allen Modellen gleich; bei einigen größeren Modellen (ab 7b) war sie bisher doppelt so hoch. Eine normale Seite braucht deutlich weniger.
+- **Dokumenten-Chat**: Neue Dokumente zu indexieren konnte den vorhandenen Schlüsselwort-Index überschreiben, und wegen eines Dokuments mit einer langen Linie oder Webadresse ohne Leerzeichen fehlte unbemerkt sein ganzer Stapel von bis zu 50 Dokumenten. Beides behoben. Fehlen im Chat ältere Dokumente, hilft einmal „Komplett neu indexieren“. Antwortet die Einbettung nicht, zum Beispiel weil gerade die Texterkennung läuft, startet „Komplett neu indexieren“ nicht und lässt den Index unverändert; eine laufende Indexierung hält an, statt Einträge ohne Bedeutungssuche zu speichern. Der Grund steht auf der Chat-Seite, „Neue Dokumente indexieren“ setzt sie fort. Bis dahin fehlen die übrigen Dokumente im Chat.
+- **Zusammenführen**: Ein Korrespondent, Tag oder Dokumenttyp wird erst gelöscht, wenn kein Dokument mehr daran hängt. Klappt etwas nicht, steht der Grund jetzt direkt an der Gruppe. Gibt es den Ziel-Eintrag nicht mehr, wird nichts geändert.
+- **Tag-Wizard**: Tags auf der Ignorier-Liste waren zum Teil unsichtbar mit ausgewählt und wurden mitgelöscht. Behoben, die Zahl auf dem Knopf stimmt jetzt auch. Solange die Ignorier-Liste nicht geladen ist, ist das Löschen gesperrt.
+- **Cloud-Import**: Antwortet rclone nicht, wird es nach Ablauf der Zeit beendet, und an der Quelle steht der Grund statt einer leeren Fehlermeldung.
+- **Logs**: Erfolgreiche Anfragen an Paperless, Ollama und Cloud-Anbieter und erfolgreiche Healthchecks stehen nicht mehr im Log, ebenso Cloud-Import-Läufe, bei denen die Quelle keine Datei enthielt. Ist Ollama nicht erreichbar, meldet der OCR-Watchdog das einmal beim Ausfall und einmal, wenn es wieder da ist, statt in jedem Durchlauf.
+
 ## 2026-11-02
 
 ### „Ollama Offline“ obwohl Ollama läuft

@@ -171,11 +171,29 @@ export const analyzeCorrespondents = (batchSize: number = 200) =>
     body: JSON.stringify({ batch_size: batchSize })
   })
 
+// Zusammenführen: Der Server antwortet auch bei einem Teilfehler mit HTTP 200 und success=false.
+// Dann wird ein Fehler geworfen, damit die Gruppe in der Oberfläche stehen bleibt und die Meldung erscheint.
+export interface MergeResponse {
+  success: boolean
+  error?: string
+  merged_count?: number
+  documents_affected?: number
+}
+
+export class MergeFailedError extends Error {}
+
+const checkMergeResult = (result: MergeResponse): MergeResponse => {
+  if (!result?.success) {
+    throw new MergeFailedError(result?.error || '')
+  }
+  return result
+}
+
 export const mergeCorrespondents = (data: { target_id: number; target_name: string; source_ids: number[] }) =>
-  fetchJson<any>('/correspondents/merge', {
+  fetchJson<MergeResponse>('/correspondents/merge', {
     method: 'POST',
     body: JSON.stringify(data),
-  })
+  }).then(checkMergeResult)
 
 export const getCorrespondentHistory = () => fetchJson<any[]>('/correspondents/history')
 
@@ -239,10 +257,10 @@ export const analyzeTags = (batchSize: number = 200) =>
   })
 
 export const mergeTags = (data: { target_id: number; target_name: string; source_ids: number[] }) =>
-  fetchJson<any>('/tags/merge', {
+  fetchJson<MergeResponse>('/tags/merge', {
     method: 'POST',
     body: JSON.stringify(data),
-  })
+  }).then(checkMergeResult)
 
 export const getTagHistory = () => fetchJson<any[]>('/tags/history')
 
@@ -341,10 +359,10 @@ export const analyzeDocumentTypes = (batchSize: number = 200) =>
   })
 
 export const mergeDocumentTypes = (data: { target_id: number; target_name: string; source_ids: number[] }) =>
-  fetchJson<any>('/document-types/merge', {
+  fetchJson<MergeResponse>('/document-types/merge', {
     method: 'POST',
     body: JSON.stringify(data),
-  })
+  }).then(checkMergeResult)
 
 export const getDocumentTypeHistory = () => fetchJson<any[]>('/document-types/history')
 

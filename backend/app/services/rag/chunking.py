@@ -129,6 +129,10 @@ class ChunkingService:
 
         sep = separators[0] if separators else " "
         remaining_seps = separators[1:] if len(separators) > 1 else [" "]
+        if len(separators) <= 1 and sep not in text:
+            # Kein Trennzeichen mehr übrig (z. B. eine lange Linie oder Webadresse): hart schneiden,
+            # sonst ruft sich die Methode mit demselben Text endlos selbst auf.
+            return [text[j:j + self.chunk_size] for j in range(0, len(text), self.chunk_size)]
 
         parts = text.split(sep)
         chunks: List[str] = []

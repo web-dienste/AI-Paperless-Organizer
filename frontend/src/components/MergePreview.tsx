@@ -1,6 +1,6 @@
 import { useState } from 'react'
 import React from 'react'
-import { Check, X, ChevronDown, ChevronUp, FileText, Loader2, Eye, ExternalLink, Ban } from 'lucide-react'
+import { Check, X, ChevronDown, ChevronUp, FileText, Loader2, Eye, ExternalLink, Ban, AlertCircle } from 'lucide-react'
 import clsx from 'clsx'
 import * as api from '../services/api'
 import { tr, locale } from '../i18n'
@@ -36,6 +36,7 @@ export default function MergePreview({ groups, entityType, analysisType: _analys
   const [expandedGroups, setExpandedGroups] = useState<Set<string>>(new Set())
   const [merging, setMerging] = useState<string | null>(null)
   const [mergedGroups, setMergedGroups] = useState<Set<string>>(new Set())
+  const [mergeErrors, setMergeErrors] = useState<Map<string, string>>(new Map())
   const [ignoredGroups, setIgnoredGroups] = useState<Set<string>>(new Set())
   
   // Document preview state
@@ -144,12 +145,25 @@ export default function MergePreview({ groups, entityType, analysisType: _analys
     const sourceIds = Array.from(selected).filter(id => id !== targetId)
     
     setMerging(groupKey)
+    setMergeErrors(prev => {
+      const next = new Map(prev)
+      next.delete(groupKey)
+      return next
+    })
     try {
       await onMerge(targetId, targetName, sourceIds, groupIndex)
       // Mark as merged using groupKey (not index!)
       setMergedGroups(prev => new Set([...prev, groupKey]))
     } catch (error) {
       console.error('Merge error:', error)
+      const detail = error instanceof Error && error.message ? error.message : tr("Unbekannter Fehler")
+      // Meldung des Servers mit dem genauen Ergebnis unverändert zeigen. Bei allem anderen
+      // (Netzwerk, Zeitlimit, Serverfehler) ist der Ausgang offen, weil der Server weiterarbeiten kann.
+      const message = error instanceof api.MergeFailedError
+        ? detail
+        : tr("Der Server hat nicht wie erwartet geantwortet: {detail}", { detail }) + '\n' +
+          tr("Ob schon etwas geändert wurde, ist offen – der Vorgang kann auf dem Server noch laufen. Bitte die Liste aktualisieren und prüfen, bevor du es erneut versuchst.")
+      setMergeErrors(prev => new Map(prev).set(groupKey, message))
     } finally {
       setMerging(null)
     }
@@ -306,6 +320,11 @@ export default function MergePreview({ groups, entityType, analysisType: _analys
                 {isMerged && (
                   <span className="flex items-center gap-1 px-3 py-1 rounded-full bg-emerald-500/20 text-emerald-400 text-sm font-medium">
                     <Check className="w-4 h-4" />{tr("Erledigt!")}</span>
+                )}
+                {mergeErrors.has(groupKey) && (
+                  <span title={tr("Zusammenführen nicht abgeschlossen")}>
+                    <AlertCircle className="w-5 h-5 text-red-400" />
+                  </span>
                 )}
                 {!isMerged && (
                   isExpanded ? (
@@ -496,6 +515,17 @@ export default function MergePreview({ groups, entityType, analysisType: _analys
                     className="input"
                   />
                 </div>
+
+                {/* Fehler beim Zusammenführen dieser Gruppe */}
+                {mergeErrors.has(groupKey) && (
+                  <div role="alert" className="p-3 rounded-lg bg-red-500/10 border border-red-500/30 flex items-start gap-3">
+                    <AlertCircle className="w-5 h-5 text-red-400 flex-shrink-0" />
+                    <div className="text-sm text-red-400">
+                      <p className="font-medium">{tr("Zusammenführen nicht abgeschlossen")}</p>
+                      <p className="whitespace-pre-line">{mergeErrors.get(groupKey)}</p>
+                    </div>
+                  </div>
+                )}
 
                 {/* Actions */}
                 <div className="flex items-center gap-3 pt-2">

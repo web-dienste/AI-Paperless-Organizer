@@ -767,7 +767,7 @@ class DocumentClassifierService:
                 return {
                     "provider": name,
                     "model": actual_model,
-                    "result": asdict(ClassificationResult(error=str(e))),
+                    "result": asdict(ClassificationResult(error=str(e) or type(e).__name__)),
                 }
 
         # All slots run strictly sequential to avoid GPU contention
